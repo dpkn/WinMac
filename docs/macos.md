@@ -541,6 +541,7 @@ All of these are off by default and only log; they change nothing else.
 
 | Switch | What it does |
 | --- | --- |
+| `WINMAC_FULLSCREEN=1` | Shows the title in a borderless window covering a whole display, menu bar included: the one holding `WINMAC_FULLSCREEN_AT=x,y` (a desktop point; WinMac.app sets it to the centre of its own display), else the one `WINMAC_WINDOW_SECONDARY` names, else the one under the pointer. `WINMAC_WINDOW_MAX` is then ignored; the render resolution is unchanged. WinMac.app: **Graphics → Fullscreen**. Use it in place of the green window button. |
 | `WINMAC_WINDOW_SECONDARY=1` | Opens the title's window on the only non-primary display. |
 | `WINMAC_WINDOW_SECONDARY=x,y` | Opens the title's window on the display that holds the desktop point `x,y`, for layouts with more than one extra display (a Sidecar iPad beside two monitors, say). |
 | `WINMAC_AUDIO_FOLLOW_DEFAULT=0` | Pins each playback stream to the output device that was the default when it started, as CrossOver's Wine does, instead of following the Mac's default output when it changes (EarPods, AirPods, speakers). See "`coreaudio-follow-default-output.patch`". |
