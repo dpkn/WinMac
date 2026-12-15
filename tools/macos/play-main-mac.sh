@@ -109,6 +109,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # rate and GPU time were the same with and without them (27.9 fps, 35.1 ms). 0 turns each off.
   d WINMAC_AUDIO_PRIORITY 1
   d WINMAC_PROCESS_PRIORITY 1
+  # Opus decoding and the mono convolutions on worker threads, off the title's mixer thread, and each convolution's
+  # scale ramped across its block rather than stepped at its edge. With them off, playback stuttered. Measured with the
+  # two priority switches above, 1 to 2 fps slower. 0 turns each off.
+  d WINMAC_APU_ASYNC 1
+  d WINMAC_DSP_ASYNC 1
+  d WINMAC_DSP_RAMP 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
   d WINMAC_BIND_REUSE 1
@@ -263,8 +269,7 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
   # Left off: WINMAC_METAL_VIEWED_SCAN and WINMAC_METAL_LATE_ENTRIES (with the view cache together, coloured blocks over
-  # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC and WINMAC_DSP_RAMP (with WINMAC_AUDIO_PRIORITY
-  # and WINMAC_PROCESS_PRIORITY, which are on above, together 1 to 2 fps slower).
+  # skin in one run).
   # Left off: WINMAC_BCPACK_FAST (under Rosetta 1.2 to 1.3 times faster for 256 KiB of output or more, 8 to 10 % slower
   # for smaller BC7 and BC6H textures).
 fi
