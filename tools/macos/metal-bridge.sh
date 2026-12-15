@@ -1125,7 +1125,8 @@ static NTSTATUS make_layer(void *p)
 // an optional live frame-rate counter (disable with WINMAC_METAL_FPS_OVERLAY=0):
 // text set with CoreText in the system font, drawn over a soft black gradient
 // that fades out from the counter's corner (WINMAC_FPS_HUD_CORNER).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline,
+    panel_premul_pipeline;
 // The counter's quad and label. The layer's panels (entry 18) use the same
 // uniform and vertex program to place their own textures (rect, inv_target).
 struct fps_hud_uniform {
@@ -1213,6 +1214,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(plane.read(at).rgb, 1);\n"
+    "}\n"
+    // The menu the bridge set itself (op 3): premultiplied, blended over the picture.
+    "fragment float4 panel_premul_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
+    "    float4 t = plane.read(min(uint2(v.uv), size - 1));\n"
+    "    if (t.a <= 0.0) discard_fragment();\n"
+    "    return t;\n"
     "}\n";
 
 // What the environment asks for; the settings menu (entry 18) and the
@@ -1420,6 +1428,212 @@ static id<MTLTexture> hud_draw_label(NSArray<NSAttributedString *> *lines, CGFlo
     *out_w = w;
     *out_h = h;
     return t;
+}
+
+// The settings menu's panel (entry 18, op 3): the PE side's rows of text (crates/winmac-gpu/src/overlay.rs, `describe`)
+// set with CoreText like the counter's label, over a rounded dark backdrop with a soft shadow, into a premultiplied BGRA
+// image for a `dw` x `dh` drawable. The description, numbers little-endian:
+//   'P', 1, columns (u16), rows (u16); each row: its band (u8: 0 plain, 1 the title, 2 the cursor's, 3 a rule) and its
+//   spans (u8); each span: its column (u16), red, green, blue (u8 each), flags (u8: 1 set heavier, 2 a tab on a chip),
+//   its length (u16) and its UTF-8.
+// A span stands at its column of a grid sized for the font. The title row's spans after the first are its tabs, set
+// against the right margin. The panel is sized from the drawable's height (1 at 1080 rows), in eighths, and smaller
+// until it fits. Returns the pixels (free them) and their size, or NULL for a description it cannot read.
+enum { MENU_ROWS_MAX = 64, MENU_SPANS_MAX = 16 };
+struct menu_span { unsigned column, flags, len; CGFloat rgb[3]; const uint8_t *text; };
+struct menu_row { unsigned band, count; struct menu_span span[MENU_SPANS_MAX]; };
+struct menu_reader { const uint8_t *p, *end; int bad; };
+
+static unsigned menu_u8(struct menu_reader *r)
+{
+    if (r->p >= r->end) {
+        r->bad = 1;
+        return 0;
+    }
+    return *r->p++;
+}
+
+static unsigned menu_u16(struct menu_reader *r)
+{
+    unsigned lo = menu_u8(r);
+    return lo | menu_u8(r) << 8;
+}
+
+// Lengths at a scale of 1: a grid column, the rows by band, the space between the backdrop's sides and the text, the
+// room left around the backdrop for its shadow, and its corners' radius.
+static const CGFloat menu_cell = 9.5, menu_row_h[4] = { 26.0, 44.0, 26.0, 13.0 }, menu_margin = 22.0,
+                     menu_pad = 24.0, menu_radius = 14.0, menu_font = 15.0;
+
+static CTLineRef menu_line(const struct menu_span *sp, CGFloat size, NSFontWeight weight, CGFloat alpha)
+{
+    NSString *text = [[NSString alloc] initWithBytes:sp->text length:sp->len encoding:NSUTF8StringEncoding];
+    NSFont *font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
+    if (!text || !font) return NULL;
+    CGColorRef c = CGColorCreateSRGB(sp->rgb[0], sp->rgb[1], sp->rgb[2], alpha);
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCTFontAttributeName: font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)c,
+    };
+    NSAttributedString *s = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    CGColorRelease(c);
+    return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)s);
+}
+
+static uint8_t *menu_draw(const uint8_t *desc, size_t len, uint32_t dw, uint32_t dh, uint32_t *out_w, uint32_t *out_h)
+{
+    struct menu_reader r = { desc, desc + len, 0 };
+    if (!desc || menu_u8(&r) != 'P' || menu_u8(&r) != 1) return NULL;
+    unsigned columns = menu_u16(&r), count = menu_u16(&r);
+    if (r.bad || !columns || columns > 400 || !count || count > MENU_ROWS_MAX || !dw || !dh) return NULL;
+    struct menu_row *rows = calloc(count, sizeof *rows);
+    if (!rows) return NULL;
+    CGFloat unit_h = 0;
+    for (unsigned i = 0; i < count && !r.bad; i++) {
+        rows[i].band = menu_u8(&r);
+        rows[i].count = menu_u8(&r);
+        if (rows[i].band > 3 || rows[i].count > MENU_SPANS_MAX) r.bad = 1;
+        for (unsigned k = 0; k < rows[i].count && !r.bad; k++) {
+            struct menu_span *sp = &rows[i].span[k];
+            sp->column = menu_u16(&r);
+            for (int c = 0; c < 3; c++) sp->rgb[c] = menu_u8(&r) / 255.0;
+            sp->flags = menu_u8(&r);
+            sp->len = menu_u16(&r);
+            sp->text = r.p;
+            if ((size_t)(r.end - r.p) < sp->len) r.bad = 1;
+            else r.p += sp->len;
+        }
+        if (!r.bad) unit_h += menu_row_h[rows[i].band];
+    }
+    if (r.bad || r.p != r.end) {
+        free(rows);
+        return NULL;
+    }
+    // A title row starts against the backdrop's top; any other first row a margin below it.
+    CGFloat top_gap = rows[0].band == 1 ? 0.0 : menu_margin * 0.75;
+    CGFloat unit_w = 2.0 * menu_margin + columns * menu_cell;
+    unit_h += top_gap + menu_margin * 0.75;
+    CGFloat s = (CGFloat)dh / 1080.0;
+    s = fmin(s, 0.94 * dw / (unit_w + 2.0 * menu_pad));
+    s = fmin(s, 0.94 * dh / (unit_h + 2.0 * menu_pad));
+    s = fmax(0.375, floor(s * 8.0) / 8.0);
+    uint32_t w = (uint32_t)ceil((unit_w + 2.0 * menu_pad) * s), h = (uint32_t)ceil((unit_h + 2.0 * menu_pad) * s);
+    uint8_t *px = calloc((size_t)w * h, 4);
+    CGColorSpaceRef cs = px ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : NULL;
+    CGContextRef ctx = cs ? CGBitmapContextCreate(px, w, h, 8, (size_t)w * 4, cs,
+                                                  kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
+    if (cs) CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(px);
+        free(rows);
+        return NULL;
+    }
+    // From here on, lengths are the picture's pixels and y counts down from the top.
+    CGContextTranslateCTM(ctx, 0, h);
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1, -1));
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetShouldSmoothFonts(ctx, false);
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    CGFloat x0 = menu_pad * s, y0 = menu_pad * s, pw = unit_w * s, ph = unit_h * s, hair = fmax(1.0, round(s));
+    CGRect box = CGRectMake(x0, y0, pw, ph);
+    CGPathRef shape = CGPathCreateWithRoundedRect(box, menu_radius * s, menu_radius * s, NULL);
+
+    // The backdrop: black, a little lighter at the top, with a soft shadow (CoreGraphics' shadow offsets are not
+    // flipped: negative is down) and a faint light edge.
+    CGColorRef shade = CGColorCreateSRGB(0, 0, 0, 0.55);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, -4.0 * s), 22.0 * s, shade);
+    CGColorRelease(shade);
+    CGContextAddPath(ctx, shape);
+    CGContextSetRGBFillColor(ctx, 0.035, 0.04, 0.05, 0.80);
+    CGContextFillPath(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, shape);
+    CGContextClip(ctx);
+    {
+        CGColorSpaceRef gs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGFloat stops[8] = { 1, 1, 1, 0.07, 1, 1, 1, 0.0 };
+        CGFloat at[2] = { 0.0, 1.0 };
+        CGGradientRef g = CGGradientCreateWithColorComponents(gs, stops, at, 2);
+        CGContextDrawLinearGradient(ctx, g, CGPointMake(0, y0), CGPointMake(0, y0 + ph * 0.45), 0);
+        CGGradientRelease(g);
+        CGColorSpaceRelease(gs);
+    }
+    CGContextRestoreGState(ctx);
+    CGContextAddPath(ctx, shape);
+    CGContextSetRGBStrokeColor(ctx, 1, 1, 1, 0.12);
+    CGContextSetLineWidth(ctx, hair);
+    CGContextStrokePath(ctx);
+
+    // The bands, then the text over them, inside the backdrop.
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, shape);
+    CGContextClip(ctx);
+    CGColorRef text_shade = CGColorCreateSRGB(0, 0, 0, 0.6);
+    CGFloat y = y0 + top_gap * s;
+    CGFloat left = x0 + menu_margin * s, right = x0 + pw - menu_margin * s;
+    for (unsigned i = 0; i < count; i++) {
+        const struct menu_row *row = &rows[i];
+        CGFloat rh = menu_row_h[row->band] * s;
+        CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+        if (row->band == 1) {
+            CGContextSetRGBFillColor(ctx, 1, 1, 1, 0.10);
+            CGContextFillRect(ctx, CGRectMake(x0, y + rh - hair, pw, hair));
+        } else if (row->band == 2) {
+            CGRect band = CGRectMake(x0 + menu_margin * 0.5 * s, y + 1.0 * s, pw - menu_margin * s, rh - 2.0 * s);
+            CGPathRef p = CGPathCreateWithRoundedRect(band, 7.0 * s, 7.0 * s, NULL);
+            CGContextAddPath(ctx, p);
+            CGContextSetRGBFillColor(ctx, 1, 1, 1, 0.13);
+            CGContextFillPath(ctx);
+            CGPathRelease(p);
+        } else if (row->band == 3) {
+            CGContextSetRGBFillColor(ctx, 1, 1, 1, 0.10);
+            CGContextFillRect(ctx, CGRectMake(left, round(y + rh * 0.5), right - left, hair));
+        }
+        // Each span's line, then where it stands: the title row's tabs right to left from the right margin.
+        CGFloat tab_right = right;
+        for (unsigned k = row->count; k-- > 0;) {
+            const struct menu_span *sp = &row->span[k];
+            int title = row->band == 1, tab = title && k > 0, heavy = sp->flags & 1;
+            CGFloat size = (title && !tab ? menu_font * 1.2 : tab ? menu_font * 0.93 : menu_font) * s;
+            NSFontWeight weight = heavy || (title && !tab) ? NSFontWeightSemibold
+                                  : (sp->flags & 2) ? NSFontWeightMedium : NSFontWeightRegular;
+            CTLineRef line = sp->len ? menu_line(sp, size, weight, 1.0) : NULL;
+            if (!line) continue;
+            CGFloat asc = 0, des = 0, lead = 0;
+            CGFloat lw = CTLineGetTypographicBounds(line, &asc, &des, &lead);
+            CGFloat x = x0 + menu_margin * s + sp->column * menu_cell * s;
+            if (tab) {
+                CGFloat chip_pad = 10.0 * s;
+                x = tab_right - lw - chip_pad;
+                if (sp->flags & 2) {
+                    CGFloat ch = round(asc + des + 10.0 * s);
+                    CGRect chip = CGRectMake(x - chip_pad, round(y + (rh - ch) * 0.5), lw + 2.0 * chip_pad, ch);
+                    CGPathRef p = CGPathCreateWithRoundedRect(chip, ch * 0.5, ch * 0.5, NULL);
+                    CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+                    CGContextAddPath(ctx, p);
+                    CGContextSetRGBFillColor(ctx, 1, 1, 1, 0.16);
+                    CGContextFillPath(ctx);
+                    CGPathRelease(p);
+                }
+                tab_right = x - chip_pad - 4.0 * s;
+            }
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0, -1.0 * s), 2.0 * s, text_shade);
+            CGContextSetTextPosition(ctx, x, round(y + (rh - (asc + des)) * 0.5 + asc));
+            CTLineDraw(line, ctx);
+            CFRelease(line);
+        }
+        y += rh;
+    }
+    CGColorRelease(text_shade);
+    CGContextRestoreGState(ctx);
+    CGPathRelease(shape);
+    CGContextRelease(ctx);
+    free(rows);
+    *out_w = w;
+    *out_h = h;
+    return px;
 }
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
@@ -1708,6 +1922,13 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"panel_premul_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    panel_premul_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
 
@@ -2110,6 +2331,8 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //   op 0: the picture of place `slot` (`width` x `height`, rows `pitch` bytes apart at `pixels`), put at `place` (0 the
 //         middle, 1 the top left corner, 2 the middle of the top), `inset` pixels in from the edges there.
 //   op 1: place `slot` shows nothing.
+//   op 3: place `slot` shows the settings menu set here (`menu_draw`) from the description at `pixels`, `pitch` bytes
+//         long, for a `width` x `height` drawable, in the middle; `ok` 0 if it could not be read or drawn.
 //   op 2: option `slot` becomes `value`; `value` returns what it is now and `ok` whether this Mac has it.
 //         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
@@ -2118,6 +2341,8 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 #define PANELS 3
 static id<MTLTexture> panel_tex[PANELS];
 static u64 panel_place[PANELS], panel_inset[PANELS];
+// Whether place's picture is premultiplied and blended (a menu set here, op 3) rather than opaque.
+static int panel_premul[PANELS];
 static int panels_shown;
 // WINMAC_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
 static id<MTLTexture> rt_view_tex;
@@ -2141,6 +2366,26 @@ static NTSTATUS panel(void *p)
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
             panel_inset[a->slot] = a->inset;
+            panel_premul[a->slot] = 0;
+            a->ok = 1;
+        } else if (a->op == 3 && a->slot < PANELS && device && panel_premul_pipeline && a->pixels && a->pitch) {
+            uint32_t w = 0, h = 0;
+            uint8_t *px = menu_draw((const uint8_t *)(uintptr_t)a->pixels, (size_t)a->pitch, (uint32_t)a->width,
+                                    (uint32_t)a->height, &w, &h);
+            if (!px) return 0;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:w height:h mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModeShared;
+            id<MTLTexture> t = [device newTextureWithDescriptor:d];
+            if (t) [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)w * 4];
+            free(px);
+            if (!t) return 0;
+            if (!panel_tex[a->slot]) panels_shown++;
+            panel_tex[a->slot] = t;
+            panel_place[a->slot] = 0;
+            panel_inset[a->slot] = 0;
+            panel_premul[a->slot] = 1;
             a->ok = 1;
         } else if (a->op == 1 && a->slot < PANELS) {
             if (panel_tex[a->slot]) panels_shown--;
@@ -2198,7 +2443,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:panel_pipeline];
+        [encoder setRenderPipelineState:i < PANELS && panel_premul[i] ? panel_premul_pipeline : panel_pipeline];
         [encoder setVertexBytes:&u length:sizeof u atIndex:0];
         [encoder setFragmentTexture:t atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
