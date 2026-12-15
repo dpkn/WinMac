@@ -72,7 +72,7 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
+After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; Command (pressed alone, so Cmd+Tab works as usual), F6 or Option+Esc gives the cursor back (`WINMAC_MOUSE_CMD_RELEASE=0` leaves Command out).
 
 | Input | On foot |
 |---|---|
@@ -128,7 +128,7 @@ In WinMac.app choose **Controls → Control layout → Xbox (pre-PR #21)** and r
 | Scroll up / down | LB / RB |
 | Left Ctrl or C, Z or middle click | L3, R3 |
 | V, Esc or P | View, Menu |
-| F8 or Option+Esc | Release mouse |
+| Command, F8 or Option+Esc | Release mouse |
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 
