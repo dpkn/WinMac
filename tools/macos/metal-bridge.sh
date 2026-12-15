@@ -36,7 +36,7 @@ fi
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework CoreText -framework CoreGraphics <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -48,6 +48,7 @@ fi
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #ifdef WINMAC_HAVE_FSR4
@@ -1060,6 +1061,9 @@ static void install_mouse_monitor_main(void)
     }];
 }
 
+// The frame-rate counter's keys (` / § and fn+F7), defined with the counter.
+static void install_hud_keys_main(void);
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1104,6 +1108,7 @@ static NTSTATUS make_layer(void *p)
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                install_hud_keys_main();
                 install_mouse_monitor_main();
             });
         }
@@ -1117,21 +1122,18 @@ static NTSTATUS make_layer(void *p)
 
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
+// an optional live frame-rate counter (disable with WINMAC_METAL_FPS_OVERLAY=0):
+// text set with CoreText in the system font, drawn over a soft black gradient
+// that fades out from the counter's corner (WINMAC_FPS_HUD_CORNER).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
-// The counter's rows: 0 the frame rate and time,
-// 1 the Mac's CPU and the program's memory, 2 and 3 the pipeline queue while pipelines are being made, with a bar under
-// them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
-// (WinMac's: frame generation making frames).
+// The counter's quad and label. The layer's panels (entry 18) use the same
+// uniform and vertex program to place their own textures (rect, inv_target).
 struct fps_hud_uniform {
-    float rect[4];
-    float inv_target[4];
-    float color[4];
-    uint32_t count0, fps_chars, count1, count2;
-    uint32_t count3, bar_on;
-    float bar_frac, bar_w;
-    uint8_t chars[128];
+    float rect[4];       // gradient quad in drawable pixels: x, y, w, h
+    float text[4];       // label image within the quad: x, y, w, h
+    float inv_target[4]; // 1/drawable w, 1/drawable h, gradient peak alpha, corner (fps_hud_corner)
 };
+_Static_assert(sizeof(struct fps_hud_uniform) == 48, "fps_hud_uniform layout");
 static id<MTLRenderPipelineState> fg_guard_pipeline;
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1175,80 +1177,9 @@ static NSString *const PRESENT_SOURCE = @
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
+    "    float4 text;\n"
     "    float4 inv_target;\n"
-    "    float4 color;\n"
-    "    uint count0, fps_chars, count1, count2;\n"
-    "    uint count3, bar_on;\n"
-    "    float bar_frac, bar_w;\n"
-    "    uchar chars[128];\n"
     "};\n"
-    "constant uchar kHudGlyphs[44][7] = {\n"
-    "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
-    "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
-    "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
-    "    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},\n" // 3
-    "    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},\n" // 4
-    "    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},\n" // 5
-    "    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E},\n" // 6
-    "    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},\n" // 7
-    "    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},\n" // 8
-    "    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},\n" // 9
-    "    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},\n" // 10: .
-    "    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n" // 11: space
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 12: F
-    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 13: P
-    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 14: S
-    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 15: m
-    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
-    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
-    "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
-    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 19: C
-    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 20: U
-    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 21: %
-    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 22: R
-    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
-    "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
-    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
-    "    {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E},\n" // 26: o
-    "    {0x00,0x00,0x1E,0x11,0x1E,0x10,0x10},\n" // 27: p
-    "    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E},\n" // 28: i
-    "    {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 29: l
-    "    {0x00,0x00,0x1E,0x11,0x11,0x11,0x11},\n" // 30: n
-    "    {0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E},\n" // 31: g
-    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 32: T
-    "    {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E},\n" // 33: e
-    "    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11},\n" // 34: x
-    "    {0x04,0x04,0x0E,0x04,0x04,0x05,0x02},\n" // 35: t
-    "    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F},\n" // 36: u
-    "    {0x00,0x00,0x16,0x19,0x10,0x10,0x10},\n" // 37: r
-    "    {0x10,0x10,0x16,0x19,0x11,0x11,0x11},\n" // 38: h
-    "    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F},\n" // 39: a
-    "    {0x01,0x01,0x0D,0x13,0x11,0x11,0x0F},\n" // 40: d
-    "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 41: f
-    "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
-    "};\n"
-    // The glyph cell at `gp` (glyph pixels from the text's corner): its row (10 glyph pixels apart), its index in the
-    // row and its raw code, with `ry` the cell's line (-1 to 8: a chip reaches a pixel above and below the glyph).
-    "static inline bool hud_cell(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread int &ry_out, thread uchar &raw_out) {\n"
-    "    if (gp.x < 0 || gp.y < -1) return false;\n"
-    "    uint yy = uint(gp.y + 1);\n"
-    "    uint row = yy / 10u;\n"
-    "    int ry = int(yy % 10u) - 1;\n"
-    "    if (row > 3u) return false;\n"
-    "    uint cnt = row == 0u ? h.count0 : row == 1u ? h.count1 : row == 2u ? h.count2 : h.count3;\n"
-    "    uint ci = uint(gp.x) / 6u;\n"
-    "    if (ci >= cnt) return false;\n"
-    "    row_out = row; ci_out = ci; ry_out = ry;\n"
-    "    raw_out = h.chars[row * 32u + ci];\n"
-    "    return true;\n"
-    "}\n"
-    "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
-    "    uint gx = uint(gp.x) % 6u;\n"
-    "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 44u) return false;\n"
-    "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
-    "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
     "    const float2 c[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
     "    float2 k = c[id];\n"
@@ -1256,43 +1187,26 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
     "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
     "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
-    "    float sc = h.inv_target.z;\n"
-    "    float radius = 3.5 * sc;\n"
-    "    float2 half_sz = h.rect.zw * 0.5;\n"
-    "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
-    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
-    "    if (d > 0.5) discard_fragment();\n"
-    "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    float border = smoothstep(-1.5, -0.5, d);\n"
-    "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
-    "    bg.a *= edge_a;\n"
-    "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
-    "    uint row = 0, ci = 0; int ry = 0; uchar raw = 0;\n"
-    "    if (hud_cell(gp, h, row, ci, ry, raw)) {\n"
-    // Frame generation's chip: dark glyphs on a bright cyan cell, a pixel taller than the glyphs each way.
-    "        if ((raw & 0x40u) != 0u && ry <= 7) {\n"
-    "            return hud_lit(gp, ry, raw) ? float4(0.02, 0.05, 0.08, edge_a) : float4(0.25, 0.86, 1.00, 0.97 * edge_a);\n"
-    "        }\n"
-    "        if (hud_lit(gp, ry, raw)) {\n"
-    "            bool dim = (raw & 0x80u) != 0u;\n"
-    "            float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
-    "                      : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
-    "            if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
-    "            return float4(fg, 0.98 * edge_a);\n"
-    "        }\n"
-    "    }\n"
-    // The pipeline queue's progress: a thin bar under the last row.
-    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
-    "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
-    "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
-    "    }\n"
-    "    int2 sp = gp - int2(1, 1);\n"
-    "    uint srow = 0, sci = 0; int sry = 0; uchar sraw = 0;\n"
-    "    if (hud_cell(sp, h, srow, sci, sry, sraw) && (sraw & 0x40u) == 0u && hud_lit(sp, sry, sraw)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
-    "    }\n"
-    "    return bg;\n"
+    // The label is premultiplied; it goes over the gradient here and the
+    // result leaves un-premultiplied for the source-alpha blend. The gradient
+    // peaks in the counter's corner (bit 0 right, bit 1 bottom), dithered so
+    // it does not band.
+    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]],\n"
+    "                                 texture2d<float> label [[texture(0)]]) {\n"
+    "    uint corner = uint(h.inv_target.w);\n"
+    "    float2 c = v.uv;\n"
+    "    if (corner & 1u) c.x = h.rect.z - c.x;\n"
+    "    if (corner & 2u) c.y = h.rect.w - c.y;\n"
+    "    float d = length(c / h.rect.zw);\n"
+    "    float g = h.inv_target.z * (1.0 - smoothstep(0.0, 1.0, d));\n"
+    "    float n = fract(sin(dot(v.position.xy, float2(12.9898, 78.233))) * 43758.5453);\n"
+    "    g = saturate(g + (n - 0.5) * (2.0 / 255.0));\n"
+    "    float4 t = float4(0.0);\n"
+    "    float2 tp = v.uv - h.text.xy;\n"
+    "    if (all(tp >= 0.0) && all(tp < h.text.zw)) t = label.read(uint2(tp));\n"
+    "    float a = t.a + g * (1.0 - t.a);\n"
+    "    if (a <= 0.0) discard_fragment();\n"
+    "    return float4(t.rgb / a, a);\n"
     "}\n"
     // A panel of the layer's own (entry 18): its texels as they are, one to a pixel of the drawable.
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
@@ -1301,59 +1215,211 @@ static NSString *const PRESENT_SOURCE = @
     "    return float4(plane.read(at).rgb, 1);\n"
     "}\n";
 
-// What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
+// What the environment asks for; the settings menu (entry 18) and the
+// counter's keys change `fps_overlay_on` while the title runs.
 static int fps_overlay_env(void)
 {
     const char *e = getenv("WINMAC_METAL_FPS_OVERLAY");
     return (!e || strcmp(e, "0") != 0) ? 1 : 0;
 }
-static int fps_overlay_on = -1;
+static _Atomic int fps_overlay_on = -1;
 static int fps_overlay_enabled(void)
 {
     if (fps_overlay_on < 0) fps_overlay_on = fps_overlay_env();
     return fps_overlay_on;
 }
 
-static uint8_t hud_char_code(char ch)
+// The counter's detail, cycled by fn+F7 (`fps_hud_cycle`):
+//   0 every row, standard size;  1 every row, smaller;
+//   2 the frame rate alone (and the pipeline queue while it runs);  3 the same, smaller.
+static _Atomic int fps_hud_mode;
+
+// The key left of 1 (` on ANSI, § on ISO keyboards) shows or hides the counter.
+static void fps_overlay_toggle(void)
 {
-    if (ch >= '0' && ch <= '9') return (uint8_t)(ch - '0');
-    switch (ch) {
-    case '.': return 10;
-    case ' ': return 11;
-    case 'F': return 12;
-    case 'P': return 13;
-    case 'S': return 14;
-    case 'm': return 15;
-    case 's': return 16;
-    case '-': return 17;
-    case '|': return 18;
-    case 'C': return 19;
-    case 'U': return 20;
-    case '%': return 21;
-    case 'R': return 22;
-    case 'A': return 23;
-    case 'M': return 24;
-    case 'G': return 25;
-    case 'o': return 26;
-    case 'p': return 27;
-    case 'i': return 28;
-    case 'l': return 29;
-    case 'n': return 30;
-    case 'g': return 31;
-    case 'T': return 32;
-    case 'e': return 33;
-    case 'x': return 34;
-    case 't': return 35;
-    case 'u': return 36;
-    case 'r': return 37;
-    case 'h': return 38;
-    case 'a': return 39;
-    case 'd': return 40;
-    case 'f': return 41;
-    case ':': return 42;
-    case 'E': return 43;
-    default:  return 11;
+    int on = !fps_overlay_enabled();
+    fps_overlay_on = on;
+    fprintf(stderr, "winmac_metal: frame-rate counter %s (key)\n", on ? "on" : "off");
+}
+
+// fn+F7: every row, smaller, the frame rate alone, smaller again, then off (and from off, every row).
+static void fps_hud_cycle(void)
+{
+    static const char *const names[4] = { "full", "full small", "frame rate", "frame rate small" };
+    int mode = fps_hud_mode;
+    if (!fps_overlay_enabled()) {
+        fps_overlay_on = 1;
+        mode = 0;
+    } else if (mode >= 3) {
+        fps_overlay_on = 0;
+        mode = 0;
+    } else {
+        mode++;
     }
+    fps_hud_mode = mode;
+    fprintf(stderr, "winmac_metal: frame-rate counter %s (fn+F7)\n", fps_overlay_enabled() ? names[mode] : "off");
+}
+
+// WINMAC_FPS_HUD_KEYS=0 leaves the counter's keys to the title. Neither key can be bound in controls.ini.
+static void install_hud_keys_main(void)
+{
+    static int installed;
+    if (installed) return;
+    installed = 1;
+    const char *e = getenv("WINMAC_FPS_HUD_KEYS");
+    if (e && strcmp(e, "0") == 0) return;
+    const NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                    | NSEventModifierFlagControl | NSEventModifierFlagShift;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        if (event.modifierFlags & mods) return event;
+        // Key codes 50 (` on ANSI) and 10 (§ on ISO): the key left of 1. 98: F7.
+        if (event.keyCode == 50 || event.keyCode == 10) {
+            if (!event.isARepeat) fps_overlay_toggle();
+            return nil;
+        }
+        if (event.keyCode == 98) {
+            if (!event.isARepeat) fps_hud_cycle();
+            return nil;
+        }
+        return event;
+    }];
+}
+
+// WINMAC_FPS_HUD_CORNER picks the counter's corner: tl (default), tr, bl or
+// br. Bit 0 set puts it on the right, bit 1 at the bottom.
+static int fps_hud_corner(void)
+{
+    static _Atomic int corner = -1;
+    int c = atomic_load_explicit(&corner, memory_order_relaxed);
+    if (c < 0) {
+        const char *e = getenv("WINMAC_FPS_HUD_CORNER");
+        c = 0;
+        if (e && (e[0] == 'b' || e[0] == 'B')) c |= 2;
+        if (e && e[0] && (e[1] == 'r' || e[1] == 'R')) c |= 1;
+        atomic_store_explicit(&corner, c, memory_order_relaxed);
+    }
+    return c;
+}
+
+// The counter's placement, in drawable pixels: `rect` gets the gradient's
+// quad (x, y, w, h), flush in the corner WINMAC_FPS_HUD_CORNER names and at
+// most the drawable's size; `text` gets the label's offset inside that quad,
+// `margin` from both edges of the corner. Returns the corner (bit 0 right,
+// bit 1 bottom).
+static int fps_hud_place(float *rect, float *text, float target_w, float target_h,
+                         float label_w, float label_h, float margin)
+{
+    float grad_w = fminf((label_w + margin) * 2.1f, target_w);
+    float grad_h = fminf((label_h + margin) * 2.4f, target_h);
+    int corner = fps_hud_corner();
+    rect[0] = (corner & 1) ? target_w - grad_w : 0.0f;
+    rect[1] = (corner & 2) ? target_h - grad_h : 0.0f;
+    rect[2] = grad_w;
+    rect[3] = grad_h;
+    text[0] = (corner & 1) ? grad_w - margin - label_w : margin;
+    text[1] = (corner & 2) ? grad_h - margin - label_h : margin;
+    return corner;
+}
+
+// The counter's label: lines set with CoreText into a premultiplied BGRA
+// image and uploaded to the next texture of a small ring, so a texture a
+// command buffer may still read is only ever replaced (when a bigger label no
+// longer fits) several labels after its last use. Only fill_fps_hud calls
+// these, on the presenting thread.
+static id<MTLTexture> hud_label_tex[4];
+static uint32_t hud_label_slot;
+
+static void hud_append(NSMutableAttributedString *s, NSString *text, NSFont *font,
+                       CGFloat r, CGFloat g, CGFloat b, CGFloat a)
+{
+    if (!font || !text) return;
+    CGColorRef c = CGColorCreateSRGB(r, g, b, a);
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCTFontAttributeName: font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)c,
+    };
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:attrs]];
+    CGColorRelease(c);
+}
+
+// `bar` in [0, 1] draws a progress bar of that fill under the last line (the
+// pipeline queue); a negative `bar` draws none.
+static id<MTLTexture> hud_draw_label(NSArray<NSAttributedString *> *lines, CGFloat s, double bar,
+                                     uint32_t *out_w, uint32_t *out_h)
+{
+    CTLineRef ct[4] = { 0 };
+    CGFloat asc[4] = { 0 }, desc[4] = { 0 };
+    CGFloat pad = ceil(4.0 * s), gap = round(2.0 * s), text_w = 0, text_h = 0;
+    CGFloat bar_h = bar >= 0.0 ? fmax(2.0, round(2.5 * s)) : 0.0, bar_gap = bar >= 0.0 ? round(4.0 * s) : 0.0;
+    size_t n = lines.count > 4 ? 4 : lines.count;
+    for (size_t i = 0; i < n; i++) {
+        ct[i] = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)lines[i]);
+        CGFloat lead = 0;
+        CGFloat w = ct[i] ? CTLineGetTypographicBounds(ct[i], &asc[i], &desc[i], &lead) : 0;
+        if (w > text_w) text_w = w;
+        text_h += asc[i] + desc[i] + (i ? gap : 0);
+    }
+    uint32_t w = (uint32_t)ceil(text_w + 2.0 * pad);
+    uint32_t h = (uint32_t)ceil(text_h + bar_gap + bar_h + 2.0 * pad);
+    uint8_t *px = (w && h) ? calloc((size_t)w * h, 4) : NULL;
+    CGColorSpaceRef cs = px ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : NULL;
+    CGContextRef ctx = cs ? CGBitmapContextCreate(px, w, h, 8, (size_t)w * 4, cs,
+                                                  kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : NULL;
+    if (cs) CGColorSpaceRelease(cs);
+    if (ctx) {
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, false);
+        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+        CGContextSetShouldSubpixelPositionFonts(ctx, true);
+        // A soft drop shadow keeps the text legible where the gradient has
+        // faded out over a bright scene.
+        CGColorRef shadow = CGColorCreateSRGB(0, 0, 0, 0.7);
+        CGContextSetShadowWithColor(ctx, CGSizeMake(0, -1.0 * s), 3.0 * s, shadow);
+        CGColorRelease(shadow);
+        CGFloat y = pad; // from the top; CoreGraphics counts from the bottom
+        for (size_t i = 0; i < n; i++) {
+            y += asc[i];
+            if (ct[i]) {
+                CGContextSetTextPosition(ctx, pad, (CGFloat)h - y);
+                CTLineDraw(ct[i], ctx);
+            }
+            y += desc[i] + gap;
+        }
+        if (bar >= 0.0) {
+            CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+            CGFloat top = pad + text_h + bar_gap;
+            CGRect track = CGRectMake(pad, (CGFloat)h - top - bar_h, text_w, bar_h);
+            CGContextSetRGBFillColor(ctx, 1, 1, 1, 0.16);
+            CGContextFillRect(ctx, track);
+            track.size.width = round(text_w * fmin(1.0, bar));
+            CGContextSetRGBFillColor(ctx, 1.00, 0.84, 0.42, 0.95);
+            CGContextFillRect(ctx, track);
+        }
+        CGContextRelease(ctx);
+    }
+    for (size_t i = 0; i < n; i++) if (ct[i]) CFRelease(ct[i]);
+    if (!ctx) {
+        free(px);
+        return nil;
+    }
+
+    uint32_t slot = (hud_label_slot + 1u) & 3u;
+    id<MTLTexture> t = hud_label_tex[slot];
+    if (!t || t.width < w || t.height < h) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:(w + 63u) & ~63u
+                                                                                     height:(h + 15u) & ~15u
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        t = [device newTextureWithDescriptor:td];
+        hud_label_tex[slot] = t;
+    }
+    if (t) [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)w * 4];
+    free(px);
+    hud_label_slot = slot;
+    *out_w = w;
+    *out_h = h;
+    return t;
 }
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
@@ -1369,7 +1435,9 @@ static void fg_note_shown(void)
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
+// Fills the uniform for a target_w x target_h drawable and returns the label to bind at fragment texture 0 (nil:
+// skip the draw).
+static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
@@ -1436,35 +1504,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
-    char row0[64], row1[48], row2[48], row3[48];
-    int fps_len = 4;
-    if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
-        if (fps_len < 0 || fps_len > 8) fps_len = 5;
-        if (disp_shown >= 0.0) {
-            // Frame generation making frames ("40 FG", not "20 FPS 40 FG"): the rate the window
-            // shows, on its chip in place of the title's rate, then the title's frame time.
-            double g = disp_shown > 999.9 ? 999.9 : disp_shown;
-            fps_len = 0;
-            snprintf(row0, sizeof(row0), "\x02 %4.1f FG \x02\x01 | \x01%4.1f\x01 ms", g, m);
-        } else if (fg_armed) {
-            // On, but no frame made in the last half second (a menu, a loading screen, a history starting over).
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms | FG idle", m);
-        } else {
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms", m);
-        }
-    } else {
-        snprintf(row0, sizeof(row0), "--.-\x01 FPS | \x01--.-\x01 ms");
-    }
-    char cpu[8], ram[8];
-    if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
-    if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
-    else snprintf(ram, sizeof(ram), "--.-G");
-    snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
-
     // The pipeline queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
     // are shown while pipelines are queued and 0.75 s after (so a queue emptied and filled again does not blink). ETA
     // from the last 20 s of progress.
@@ -1489,11 +1528,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         rate_head = (rate_head + 1) % 48;
         if (rate_n < 48) rate_n++;
     }
-    row2[0] = row3[0] = 0;
-    float bar_frac = 0.0f;
+    char pipes_s[64], time_s[64];
+    pipes_s[0] = time_s[0] = 0;
+    double bar_frac = -1.0;
     if (compiling && sess_start != 0) {
         u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
-        snprintf(row2, sizeof(row2), "Pipelines %llu\x01 left | \x01%llu\x01 done",
+        snprintf(pipes_s, sizeof(pipes_s), "Pipelines  %llu left    %llu done",
                  (unsigned long long)pipes_left, (unsigned long long)done_s);
         u64 spent = (now - sess_start) / 1000000000ull;
         double rate = 0.0;
@@ -1509,67 +1549,122 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             if (s >= 6000) snprintf(eta, sizeof(eta), "%llu:%02llu:%02llu", s / 3600, s / 60 % 60, s % 60);
             else snprintf(eta, sizeof(eta), "%llu:%02llu", s / 60, s % 60);
         } else snprintf(eta, sizeof(eta), "--:--");
-        snprintf(row3, sizeof(row3), "\x01" "spent\x01 %llu:%02llu\x01 | ETA\x01 %s",
+        snprintf(time_s, sizeof(time_s), "spent %llu:%02llu    ETA %s",
                  (unsigned long long)(spent / 60), (unsigned long long)(spent % 60), eta);
         u64 all = done_s + pipes_left;
-        bar_frac = all ? (float)((double)done_s / (double)all) : 1.0f;
+        bar_frac = all ? (double)done_s / (double)all : 1.0;
     }
 
-    memset(hud, 0, sizeof(*hud));
-    const char *rows[4] = { row0, row1, row2, row3 };
-    uint32_t lens[4] = { 0, 0, 0, 0 };
-    for (int r = 0; r < 4; r++) {
-        int dim = 0, chip = 0;
-        for (const char *c = rows[r]; *c && lens[r] < 32; c++) {
-            if (*c == '\x01') { dim = !dim; continue; }
-            if (*c == '\x02') { chip = !chip; continue; }
-            uint8_t g = hud_char_code(*c);
-            if (chip) g |= 0x40;
-            else if (dim || *c == '|') g |= 0x80;
-            hud->chars[32u * (uint32_t)r + lens[r]++] = g;
-        }
-    }
-    hud->count0 = lens[0];
-    hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = lens[1];
-    hud->count2 = lens[2];
-    hud->count3 = lens[3];
-
-    uint32_t max_len = 1;
-    for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
-    // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
-    // WINMAC_METAL_HUD_SCALE=1 to 6 sets it.
+    // What the counter says. The big number is the rate the window shows (frame generation's frames counted when it
+    // makes them); its colour is the title's own smoothness. Re-set only when the text changes, at most every 100 ms
+    // unless the size changed.
+    const int mode = fps_hud_mode;
+    const int mini = mode >= 2;
+    const int compact = mode == 1 || mode == 3;
+    // About 11 pt at 1080p and 23 px (a Retina 11.5 pt) at 2160p, never under 11 px; compact modes 70 % of that.
+    // WINMAC_METAL_HUD_SCALE=1 to 6 scales it (2 is the default size).
     static float sc_env = -1.0f;
     if (sc_env < 0.0f) {
         const char *e = getenv("WINMAC_METAL_HUD_SCALE");
         int v = e ? atoi(e) : 0;
         sc_env = (v >= 1 && v <= 6) ? (float)v : 0.0f;
     }
-    float sc =sc_env > 0.0f ? sc_env : 2.0f;
-    float text_w = (float)(max_len * 6u - 1u);
-    hud->bar_on = lens[2] > 0 ? 1u : 0u;
-    hud->bar_frac = bar_frac;
-    hud->bar_w = text_w;
-    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
-    float box_w = (text_w + 10.0f) * sc;
-    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
-    float margin = 6.0f * sc;
-    hud->rect[0] = margin;
-    hud->rect[1] = margin;
-    hud->rect[2] = box_w;
-    hud->rect[3] = box_h;
+    CGFloat small = round(fmax(11.0, (double)target_h * 0.0105) * (sc_env > 0.0f ? sc_env / 2.0 : 1.0));
+    if (compact) small = round(fmax(9.0, small * 0.7));
+    CGFloat big = round(small * 1.45);
+    CGFloat sc = small / 12.0;
+    int tier = (disp_fps < 0.0 || disp_fps >= 28.0) ? 0 : (disp_fps >= 20.0 ? 1 : 2);
+    int making = disp_shown >= 0.0;
+
+    char fps_s[16], real_s[16], ms_s[24], sys_s[64];
+    real_s[0] = 0;
+    if (disp_fps >= 0.0) {
+        double f = making ? disp_shown : disp_fps;
+        snprintf(fps_s, sizeof(fps_s), "%.0f", f > 999.9 ? 999.9 : f);
+        if (making) snprintf(real_s, sizeof(real_s), "%.0f", disp_fps > 999.9 ? 999.9 : disp_fps);
+        snprintf(ms_s, sizeof(ms_s), "%.1f ms", disp_ms > 999.9 ? 999.9 : disp_ms);
+    } else {
+        snprintf(fps_s, sizeof(fps_s), "--");
+        snprintf(ms_s, sizeof(ms_s), "-- ms");
+    }
+    char cpu_s[16], ram_s[16];
+    if (disp_cpu >= 0.0) snprintf(cpu_s, sizeof(cpu_s), "%.0f%%", disp_cpu); else snprintf(cpu_s, sizeof(cpu_s), "--");
+    if (disp_ram_gb >= 0.0) snprintf(ram_s, sizeof(ram_s), "%.1f GB", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
+    else snprintf(ram_s, sizeof(ram_s), "-- GB");
+    snprintf(sys_s, sizeof(sys_s), "CPU %s    RAM %s", cpu_s, ram_s);
+    int bar_pct = bar_frac >= 0.0 ? (int)(bar_frac * 100.0) : -1;
+
+    static char last_key[256];
+    static id<MTLTexture> label;
+    static uint32_t label_w, label_h;
+    static u64 last_label;
+    static int last_small;
+    char key[256];
+    snprintf(key, sizeof(key), "%d|%d|%d|%d|%d|%s|%s|%s|%s|%s|%s|%d", mode, (int)small, tier, making, fg_armed,
+             fps_s, real_s, ms_s, sys_s, pipes_s, time_s, bar_pct);
+    if (strcmp(key, last_key) != 0 && (!label || (int)small != last_small || now - last_label >= 100000000ull)) {
+        @autoreleasepool {
+            NSFont *num = [NSFont monospacedDigitSystemFontOfSize:big weight:NSFontWeightSemibold];
+            NSFont *lab = [NSFont monospacedDigitSystemFontOfSize:small weight:NSFontWeightMedium];
+            NSFont *txt = [NSFont monospacedDigitSystemFontOfSize:small weight:NSFontWeightRegular];
+            static const CGFloat tier_rgb[3][3] = {
+                { 0.62, 0.96, 0.70 }, // smooth
+                { 1.00, 0.84, 0.42 }, // borderline
+                { 1.00, 0.52, 0.48 }, // struggling
+            };
+            const CGFloat *c = tier_rgb[tier];
+            // "NN FPS FG (MM real)    T ms" while frame generation makes frames, "NN FPS    T ms    FG idle" while it is
+            // on and makes none (a menu, a loading screen), "NN FPS    T ms" otherwise.
+            NSMutableAttributedString *l0 = [NSMutableAttributedString new];
+            hud_append(l0, @(fps_s), num, c[0], c[1], c[2], 1.0);
+            if (!mini) {
+                hud_append(l0, @" FPS", lab, 1, 1, 1, 0.72);
+                if (making) {
+                    hud_append(l0, @" FG", lab, 0.45, 0.88, 1.0, 0.95);
+                    hud_append(l0, [NSString stringWithFormat:@" (%s real)", real_s], txt, 1, 1, 1, 0.72);
+                }
+                hud_append(l0, [NSString stringWithFormat:@"    %s", ms_s], txt, 1, 1, 1, 0.58);
+                if (!making && fg_armed) hud_append(l0, @"    FG idle", txt, 0.45, 0.88, 1.0, 0.6);
+            }
+            NSMutableArray<NSAttributedString *> *lines = [NSMutableArray arrayWithObject:l0];
+            if (!mini) {
+                NSMutableAttributedString *l1 = [NSMutableAttributedString new];
+                hud_append(l1, @(sys_s), txt, 1, 1, 1, 0.58);
+                [lines addObject:l1];
+            }
+            if (pipes_s[0]) {
+                NSMutableAttributedString *l2 = [NSMutableAttributedString new];
+                hud_append(l2, @(pipes_s), lab, 1.00, 0.84, 0.42, 0.92);
+                [lines addObject:l2];
+                if (!mini && time_s[0]) {
+                    NSMutableAttributedString *l3 = [NSMutableAttributedString new];
+                    hud_append(l3, @(time_s), txt, 1.00, 0.84, 0.42, 0.62);
+                    [lines addObject:l3];
+                }
+            }
+            uint32_t w = 0, h = 0;
+            id<MTLTexture> t = hud_draw_label(lines, sc, pipes_s[0] ? bar_frac : -1.0, &w, &h);
+            if (t) {
+                label = t;
+                label_w = w;
+                label_h = h;
+            }
+        }
+        snprintf(last_key, sizeof(last_key), "%s", key);
+        last_label = now;
+        last_small = (int)small;
+    }
+
+    memset(hud, 0, sizeof(*hud));
+    float margin = roundf(8.0f * (float)sc);
+    int corner = fps_hud_place(hud->rect, hud->text, target_w, target_h, (float)label_w, (float)label_h, margin);
+    hud->text[2] = (float)label_w;
+    hud->text[3] = (float)label_h;
     hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
     hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
-    hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
-
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
-        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
-        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
-    } else {
-        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
-    }
+    hud->inv_target[2] = 0.62f;
+    hud->inv_target[3] = (float)corner;
+    return label;
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -2112,6 +2207,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
 
 // The frame-rate overlay of the last real frame, for the interpolated one.
 static struct fps_hud_uniform fg_hud_last;
+static id<MTLTexture> fg_hud_label;
 static int fg_hud_saved;
 
 // mac: WINMAC_METAL_FRAME_LEVELS=1, a measure: each presented frame's picture (the title's plane, without the
@@ -2626,10 +2722,11 @@ static NTSTATUS present(void *p)
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
-                                if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
+                                if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved && fg_hud_label) {
                                     [ienc setRenderPipelineState:fps_hud_pipeline];
                                     [ienc setVertexBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
                                     [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
+                                    [ienc setFragmentTexture:fg_hud_label atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
                                 draw_panels(ienc, iviewport);
@@ -2748,12 +2845,15 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
-            fg_hud_last = hud; fg_hud_saved = 1;
-            [encoder setRenderPipelineState:fps_hud_pipeline];
-            [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            id<MTLTexture> label = fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
+            fg_hud_last = hud; fg_hud_label = label; fg_hud_saved = 1;
+            if (label) {
+                [encoder setRenderPipelineState:fps_hud_pipeline];
+                [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder setFragmentTexture:label atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
         }
         draw_panels(encoder, viewport);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
